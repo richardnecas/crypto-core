@@ -13,6 +13,7 @@ path = "src/bin/uniffi_bindgen.rs"
 
 [dependencies]
 crypto-core = { path = "../crypto-core" }
+crypto-plonk = { path = "../crypto-plonk" }
 ark-bls12-381.workspace = true
 ark-serialize.workspace = true
 ark-std.workspace = true

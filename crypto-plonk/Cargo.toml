@@ -1,0 +1,11 @@
+[package]
+name = "crypto-plonk"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dusk-plonk.workspace = true
+dusk-poseidon.workspace = true
+dusk-bytes.workspace = true
+blake2.workspace = true
+rand_core.workspace = true

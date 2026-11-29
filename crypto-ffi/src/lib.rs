@@ -1,6 +1,8 @@
 //! FFI most (UniFFI) nad `crypto-core`.
 //! Přes hranici jdou jen bajty, řetězce a jednoduché records. Žádná arkworks struktura.
 
+mod plonk;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
@@ -19,6 +21,8 @@ pub enum CryptoError {
     SerializationError(String),
     #[error("Kryptografická chyba BBS+: {0}")]
     BbsError(String),
+    #[error("Chyba PLONK: {0}")]
+    PlonkError(String),
     #[error("Neplatný vstup: {0}")]
     InvalidInput(String),
 }
