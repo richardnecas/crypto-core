@@ -1,0 +1,20 @@
+[package]
+name = "crypto-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "crypto_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+
+[dependencies]
+crypto-core = { path = "../crypto-core" }
+ark-bls12-381.workspace = true
+ark-serialize.workspace = true
+ark-std.workspace = true
+uniffi = { workspace = true, features = ["cli"] }
+thiserror.workspace = true

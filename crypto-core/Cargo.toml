@@ -1,0 +1,12 @@
+[package]
+name = "crypto-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bbs_plus.workspace = true
+dock_crypto_utils.workspace = true
+ark-bls12-381.workspace = true
+ark-ff.workspace = true
+ark-std.workspace = true
+blake2.workspace = true

@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crypto-core", "crypto-ffi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+bbs_plus = "0.25.0"
+dock_crypto_utils = "0.23.0"
+ark-bls12-381 = "0.4.0"
+ark-ff = "0.4.2"
+ark-std = "0.4.0"
+ark-serialize = "0.4.2"
+blake2 = "0.10"
+uniffi = "0.32.2"
+thiserror = "2.0.21"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

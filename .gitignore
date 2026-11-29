@@ -1,0 +1,6 @@
+/target
+crypto-core/.idea
+crypto-core/target
+Cargo.lock
+/android-app/
+/.idea/
