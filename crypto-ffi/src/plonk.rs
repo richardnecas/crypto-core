@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use crypto_plonk::credential;
 use crypto_plonk::disclosure::{self, ATTRIBUTES};
 use crypto_plonk::{
     preimage, proof_from_bytes, proof_to_bytes, random_scalar, scalar_from_bytes,
@@ -49,6 +50,25 @@ pub struct PlonkCommitmentResult {
 }
 
 #[derive(uniffi::Record)]
+pub struct PlonkIssuerKeysResult {
+    pub secret_key_bytes: Vec<u8>,
+    pub public_key_bytes: Vec<u8>,
+    pub execution_time_us: u64,
+}
+
+#[derive(uniffi::Record)]
+pub struct PlonkCredentialResult {
+    /// Soukromý blinding r (32 B), zůstává u držitele.
+    pub blinding_bytes: Vec<u8>,
+    /// Závazek C (32 B). Je jen informativní, do důkazu ani k verifieru nejde.
+    pub commitment_bytes: Vec<u8>,
+    /// Podpis vydavatele na C (64 B), držitel ho dokazuje uvnitř obvodu.
+    pub signature_bytes: Vec<u8>,
+    pub signature_size_bytes: u64,
+    pub execution_time_us: u64,
+}
+
+#[derive(uniffi::Record)]
 pub struct PlonkVerifyResult {
     pub is_valid: bool,
     pub execution_time_us: u64,
@@ -59,6 +79,7 @@ struct State {
     pp: Option<PublicParameters>,
     preimage: Option<(Prover, Verifier)>,
     disclosure: Option<(Prover, Verifier)>,
+    credential: Option<(Prover, Verifier)>,
 }
 
 #[derive(uniffi::Object)]
@@ -97,6 +118,12 @@ fn check_index(index: u32) -> Result<usize, CryptoError> {
         )));
     }
     Ok(i)
+}
+
+/// Klíč vydavatele se dekóduje a zkontroluje (na křivce, v podskupině, není identita).
+fn parse_issuer_pk(bytes: &[u8]) -> Result<credential::IssuerPublicKey, CryptoError> {
+    credential::public_key_from_bytes(bytes)
+        .map_err(|_| CryptoError::InvalidInput("Neplatný veřejný klíč vydavatele".into()))
 }
 
 fn micros(start: Instant) -> u64 {
@@ -140,6 +167,7 @@ impl PlonkSession {
         st.pp = Some(pp);
         st.preimage = None; // klíče patří k původnímu SRS
         st.disclosure = None;
+        st.credential = None;
         Ok(result)
     }
 
@@ -276,7 +304,7 @@ impl PlonkSession {
         let (proof, public_inputs) = disclosure::prove::<ATTRIBUTES, _>(
             prover, &mut OsRng, &attributes, &blinding, &revealed,
         )
-        .map_err(plonk_err)?;
+            .map_err(plonk_err)?;
         let elapsed = micros(start);
 
         let proof_bytes = proof_to_bytes(&proof);
@@ -310,6 +338,135 @@ impl PlonkSession {
 
         let start = Instant::now();
         let res = disclosure::verify::<ATTRIBUTES>(verifier, &proof, &commitment, &revealed);
+        let elapsed = micros(start);
+
+        Ok(PlonkVerifyResult {
+            is_valid: res.is_ok(),
+            execution_time_us: elapsed,
+        })
+    }
+
+    // --- Krok 3: odhalení atributů s podpisem vydavatele ověřeným v obvodu ---
+    // Žádné BBS: vydavatel podepisuje Schnorrovým podpisem nad JubJub.
+    // Obvod je větší, pro `compileCredential` je potřeba SRS alespoň 2^13.
+
+    /// Vydavatel: nový pár klíčů (jubjub-schnorr).
+    pub fn issuer_keygen(&self) -> Result<PlonkIssuerKeysResult, CryptoError> {
+        let start = Instant::now();
+        let (sk, pk) = credential::issuer_keygen(&mut OsRng);
+        let elapsed = micros(start);
+        Ok(PlonkIssuerKeysResult {
+            secret_key_bytes: credential::secret_key_to_bytes(&sk),
+            public_key_bytes: credential::public_key_to_bytes(&pk),
+            execution_time_us: elapsed,
+        })
+    }
+
+    /// Vydavatel: zvolí blinding, spočítá závazek C a podepíše ho (obdoba `ffiBbsSign`).
+    pub fn issue_credential(
+        &self,
+        claims: Vec<String>,
+        secret_key_bytes: Vec<u8>,
+    ) -> Result<PlonkCredentialResult, CryptoError> {
+        let attributes = to_attributes(&claims)?;
+        let sk = credential::secret_key_from_bytes(&secret_key_bytes).map_err(ser_err)?;
+
+        let start = Instant::now();
+        let cred = credential::issue::<ATTRIBUTES, _>(&mut OsRng, &sk, &attributes);
+        let elapsed = micros(start);
+
+        let signature_bytes = credential::signature_to_bytes(&cred.signature);
+        Ok(PlonkCredentialResult {
+            blinding_bytes: scalars_to_bytes(&[cred.blinding]),
+            commitment_bytes: scalars_to_bytes(&[cred.commitment]),
+            signature_size_bytes: signature_bytes.len() as u64,
+            signature_bytes,
+            execution_time_us: elapsed,
+        })
+    }
+
+    pub fn compile_credential(&self) -> Result<PlonkCompileResult, CryptoError> {
+        let mut st = self.lock()?;
+        let pp = st
+            .pp
+            .as_ref()
+            .ok_or_else(|| CryptoError::InvalidInput("Nejdřív zavolej setupSrs".into()))?;
+
+        let start = Instant::now();
+        let (prover, verifier) = credential::compile::<ATTRIBUTES>(pp).map_err(plonk_err)?;
+        let elapsed = micros(start);
+
+        let result = PlonkCompileResult {
+            prover_key_size_bytes: prover.to_bytes().len() as u64,
+            verifier_key_size_bytes: verifier.to_bytes().len() as u64,
+            execution_time_us: elapsed,
+        };
+        st.credential = Some((prover, verifier));
+        Ok(result)
+    }
+
+    /// Holder: důkaz znalosti pověření podepsaného vydavatelem (obdoba `ffiBbsProve`).
+    pub fn prove_credential(
+        &self,
+        claims: Vec<String>,
+        blinding_bytes: Vec<u8>,
+        signature_bytes: Vec<u8>,
+        issuer_public_key_bytes: Vec<u8>,
+        revealed_indices: Vec<u32>,
+    ) -> Result<PlonkProofResult, CryptoError> {
+        let attributes = to_attributes(&claims)?;
+        let blinding = scalar_from_bytes(&blinding_bytes).map_err(ser_err)?;
+        let signature = credential::signature_from_bytes(&signature_bytes).map_err(ser_err)?;
+        let issuer_pk = parse_issuer_pk(&issuer_public_key_bytes)?;
+        let revealed: BTreeSet<usize> = revealed_indices
+            .into_iter()
+            .map(check_index)
+            .collect::<Result<_, _>>()?;
+
+        let st = self.lock()?;
+        let (prover, _) = st
+            .credential
+            .as_ref()
+            .ok_or_else(|| CryptoError::InvalidInput("Nejdřív zavolej compileCredential".into()))?;
+
+        let start = Instant::now();
+        let (proof, public_inputs) = credential::prove::<ATTRIBUTES, _>(
+            prover, &mut OsRng, &attributes, &blinding, &signature, &issuer_pk, &revealed,
+        )
+            .map_err(plonk_err)?;
+        let elapsed = micros(start);
+
+        let proof_bytes = proof_to_bytes(&proof);
+        Ok(PlonkProofResult {
+            proof_size_bytes: proof_bytes.len() as u64,
+            proof_bytes,
+            public_inputs_bytes: scalars_to_bytes(&public_inputs),
+            execution_time_us: elapsed,
+        })
+    }
+
+    /// Verifier: jen důkaz, veřejný klíč vydavatele a odhalené atributy (obdoba `ffiBbsVerify`).
+    pub fn verify_credential(
+        &self,
+        proof_bytes: Vec<u8>,
+        issuer_public_key_bytes: Vec<u8>,
+        revealed_attributes: Vec<RevealedAttribute>,
+    ) -> Result<PlonkVerifyResult, CryptoError> {
+        let proof = proof_from_bytes(&proof_bytes).map_err(ser_err)?;
+        let issuer_pk = parse_issuer_pk(&issuer_public_key_bytes)?;
+        let mut revealed = BTreeMap::new();
+        for attr in revealed_attributes {
+            revealed.insert(check_index(attr.index)?, string_to_scalar(&attr.value));
+        }
+
+        let st = self.lock()?;
+        let (_, verifier) = st
+            .credential
+            .as_ref()
+            .ok_or_else(|| CryptoError::InvalidInput("Nejdřív zavolej compileCredential".into()))?;
+
+        let start = Instant::now();
+        let res = credential::verify::<ATTRIBUTES>(verifier, &proof, &issuer_pk, &revealed);
         let elapsed = micros(start);
 
         Ok(PlonkVerifyResult {
@@ -388,9 +545,9 @@ mod disclosure_tests {
             "nationality: CZ",
             "age_over_18: true",
         ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
     }
 
     fn revealed(pairs: &[(u32, &str)]) -> Vec<RevealedAttribute> {
@@ -494,5 +651,156 @@ mod disclosure_tests {
             let dusk_bytes = scalars_to_bytes(&[string_to_scalar(text)]);
             assert_eq!(ark_bytes, dusk_bytes, "rozdílné kódování pro {text:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    fn claims() -> Vec<String> {
+        [
+            "given_name: Jan",
+            "family_name: Novak",
+            "birth_date: 1999-05-12",
+            "nationality: CZ",
+            "age_over_18: true",
+        ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    fn revealed(pairs: &[(u32, &str)]) -> Vec<RevealedAttribute> {
+        pairs
+            .iter()
+            .map(|(i, v)| RevealedAttribute { index: *i, value: v.to_string() })
+            .collect()
+    }
+
+    fn session() -> Arc<PlonkSession> {
+        let s = PlonkSession::new();
+        s.setup_srs(13).expect("SRS");
+        s.compile_credential().expect("compile");
+        s
+    }
+
+    #[test]
+    fn plonk_ffi_credential_flow() {
+        let s = PlonkSession::new();
+        let srs = s.setup_srs(13).unwrap();
+        let comp = s.compile_credential().unwrap();
+        let keys = s.issuer_keygen().unwrap();
+        let cred = s.issue_credential(claims(), keys.secret_key_bytes.clone()).unwrap();
+        let proof = s
+            .prove_credential(
+                claims(),
+                cred.blinding_bytes.clone(),
+                cred.signature_bytes.clone(),
+                keys.public_key_bytes.clone(),
+                vec![0, 4],
+            )
+            .unwrap();
+        let ver = s
+            .verify_credential(
+                proof.proof_bytes.clone(),
+                keys.public_key_bytes.clone(),
+                revealed(&[(0, "given_name: Jan"), (4, "age_over_18: true")]),
+            )
+            .unwrap();
+
+        println!(
+            "CREDENTIAL (5 atributů, odhaleno 0 a 4, podpis vydavatele v obvodu): SRS 2^13 {} us ({} B) | compile {} us (pk {} B, vk {} B) | keygen {} us | issue {} us (podpis {} B) | prove {} us, důkaz {} B | verify {} us",
+            srs.execution_time_us, srs.srs_size_bytes, comp.execution_time_us,
+            comp.prover_key_size_bytes, comp.verifier_key_size_bytes, keys.execution_time_us,
+            cred.execution_time_us, cred.signature_size_bytes,
+            proof.execution_time_us, proof.proof_size_bytes, ver.execution_time_us
+        );
+        assert!(ver.is_valid);
+        // veřejné vstupy: 2 (klíč vydavatele) + 2 * 5 (selektor a hodnota), žádné C
+        assert_eq!(proof.public_inputs_bytes.len(), 32 * (2 + 2 * ATTRIBUTES));
+        assert!(!proof
+            .public_inputs_bytes
+            .chunks(32)
+            .any(|c| c == cred.commitment_bytes.as_slice()));
+    }
+
+    #[test]
+    fn plonk_ffi_credential_rejects_wrong_issuer_and_forged_attribute() {
+        let s = session();
+        let keys = s.issuer_keygen().unwrap();
+        let other = s.issuer_keygen().unwrap();
+        let cred = s.issue_credential(claims(), keys.secret_key_bytes).unwrap();
+        let proof = s
+            .prove_credential(
+                claims(), cred.blinding_bytes, cred.signature_bytes,
+                keys.public_key_bytes.clone(), vec![0, 4],
+            )
+            .unwrap();
+        let ok_attrs = revealed(&[(0, "given_name: Jan"), (4, "age_over_18: true")]);
+
+        // jiný vydavatel
+        let res = s
+            .verify_credential(proof.proof_bytes.clone(), other.public_key_bytes, ok_attrs)
+            .unwrap();
+        assert!(!res.is_valid);
+        // podvržený atribut
+        let res = s
+            .verify_credential(
+                proof.proof_bytes,
+                keys.public_key_bytes,
+                revealed(&[(0, "given_name: Jan"), (4, "age_over_18: false")]),
+            )
+            .unwrap();
+        assert!(!res.is_valid);
+    }
+
+    #[test]
+    fn plonk_ffi_credential_validates_input() {
+        let s = session();
+        let keys = s.issuer_keygen().unwrap();
+        let cred = s.issue_credential(claims(), keys.secret_key_bytes.clone()).unwrap();
+
+        // špatná délka tajného klíče a podpisu
+        assert!(matches!(
+            s.issue_credential(claims(), vec![1, 2, 3]),
+            Err(CryptoError::SerializationError(_))
+        ));
+        assert!(matches!(
+            s.prove_credential(claims(), cred.blinding_bytes.clone(), vec![0; 10],
+                keys.public_key_bytes.clone(), vec![0]),
+            Err(CryptoError::SerializationError(_))
+        ));
+        // neplatný veřejný klíč vydavatele (nesmysl a identita)
+        let mut identity = vec![0u8; 32];
+        identity[0] = 1;
+        for bad in [vec![1, 2, 3], identity] {
+            assert!(matches!(
+                s.prove_credential(claims(), cred.blinding_bytes.clone(),
+                    cred.signature_bytes.clone(), bad.clone(), vec![0]),
+                Err(CryptoError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                s.verify_credential(vec![0; 10], bad, vec![]),
+                Err(CryptoError::SerializationError(_)) | Err(CryptoError::InvalidInput(_))
+            ));
+        }
+        // index mimo rozsah
+        assert!(matches!(
+            s.prove_credential(claims(), cred.blinding_bytes.clone(), cred.signature_bytes.clone(),
+                keys.public_key_bytes.clone(), vec![99]),
+            Err(CryptoError::InvalidInput(_))
+        ));
+        // SRS 2^12 je pro tento obvod malé a musí to skončit chybou, ne pádem
+        let small = PlonkSession::new();
+        small.setup_srs(12).unwrap();
+        assert!(matches!(small.compile_credential(), Err(CryptoError::PlonkError(_))));
+        // volání bez compileCredential
+        let fresh = PlonkSession::new();
+        assert!(matches!(
+            fresh.prove_credential(claims(), cred.blinding_bytes, cred.signature_bytes,
+                keys.public_key_bytes, vec![0]),
+            Err(CryptoError::InvalidInput(_))
+        ));
     }
 }

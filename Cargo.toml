@@ -19,6 +19,7 @@ thiserror = "2.0.21"
 dusk-plonk = "0.24"
 dusk-poseidon = { version = "0.44", features = ["zk"] }
 dusk-bytes = "0.1"
+jubjub-schnorr = { version = "0.7", features = ["zk"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 
 [profile.release]

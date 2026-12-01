@@ -7,5 +7,6 @@ edition.workspace = true
 dusk-plonk.workspace = true
 dusk-poseidon.workspace = true
 dusk-bytes.workspace = true
+jubjub-schnorr.workspace = true
 blake2.workspace = true
 rand_core.workspace = true

@@ -11,6 +11,7 @@ pub use dusk_plonk::prelude::{
     BlsScalar, Error as PlonkError, Proof, Prover, PublicParameters, Verifier,
 };
 
+pub mod credential;
 pub mod disclosure;
 pub mod preimage;
 
